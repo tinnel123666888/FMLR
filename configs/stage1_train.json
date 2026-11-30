@@ -1,0 +1,10 @@
+{
+  "datasets": [
+    {
+      "name": "fmlr_stage1_curated_70k",
+      "path": "../datasets/FMLR-Curated-Train/stage1_train_70k.jsonl",
+      "image_folder": "../datasets",
+      "repeat": 1.0
+    }
+  ]
+}
