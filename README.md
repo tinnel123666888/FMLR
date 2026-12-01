@@ -1,4 +1,4 @@
-# FMLR: Fused Multimodal Latent Reasoning
+# FMLR: Fused Multi-Latent Reasoning
 
 <p align="center">
   <a href="https://huggingface.co/tinnel123/FMLR-8B"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Model-FMLR--8B-blue" alt="HuggingFace Model"></a>
@@ -6,7 +6,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-slate" alt="License"></a>
 </p>
 
-Official PyTorch implementation, model weights, and full training corpora for **FMLR (Fused Multimodal Latent Reasoning)** — a two-stage multimodal latent reasoning framework that compresses interleaved region-grounded visual-textual chains of thought into **compact, adaptive continuous latent trajectories**.
+Official PyTorch implementation, model weights, and full training corpora for ***Fused Multi-Latent Reasoning: Unified Multimodal Reasoning in Latent Space (FMLR)*** — a two-stage multimodal latent reasoning framework that compresses interleaved region-grounded visual-textual chains of thought into **compact, adaptive continuous latent trajectories**.
 
 <p align="center">
   <img src="assets/teaser.png" width="96%" alt="FMLR Paradigm Overview">
@@ -16,9 +16,9 @@ Official PyTorch implementation, model weights, and full training corpora for **
 
 ## Highlights
 
-- **Fused Visual-Semantic Latent Space**: Instead of generating verbose `<box>...</box><think>...</think>` token chains or reconstructing low-level pixel patches, FMLR aligns each continuous latent step with a unified 4,096-D multimodal embedding fusing both the **cropped region of interest** and its **stepwise semantic rationale**.
-- **Minimum Sufficient Latent GRPO (`MSL-GRPO`)**: Jointly optimizes continuous Gaussian latent actions, binary `<latent>` / `</latent_end>` stopping decisions, and discrete `<answer>` tokens using counterfactual prefix sufficiency probing (`S`), task correctness (`C`), and over-thinking regularization (`L`).
-- **Strong Accuracy–Efficiency Pareto Frontier**: Built on `Qwen3-VL-8B-Instruct`, **FMLR-8B** reaches **73.95%** macro-average accuracy across 8 visual reasoning benchmarks (**+4.01%** over the base model and **+2.42%** over Stage-1 alignment) with an average of **1.74** latent steps and **8.96** generated tokens, delivering a **6.2×** inference speedup over explicit thinking VLMs.
+- **Fused Visual-Semantic Latent Space**: Instead of generating verbose `<box>...</box><think>...</think>` token chains or reconstructing low-level pixel patches, FMLR aligns each continuous latent unit with a unified 4,096-D multimodal embedding fusing both the **cropped region of interest** and its **stepwise semantic rationale**.
+- **Minimum-Sufficient Latent GRPO (`MSL-GRPO`)**: Jointly optimizes continuous Gaussian latent actions, binary `<latent>` / `</latent_end>` stopping decisions, and discrete `<answer>` tokens using counterfactual prefix sufficiency probing (`S`), task correctness (`C`), and per-unit latent cost (`L`).
+- **Strong Accuracy–Efficiency Pareto Frontier**: Built on `Qwen3-VL-8B-Instruct`, **FMLR-8B** reaches **73.95%** macro-average accuracy across 8 visual reasoning benchmarks (`13,266` questions total — **+6.16%** over `Qwen3-VL-8B-Instruct` `67.79%` and **+2.42%** over Stage-1 alignment `71.53%`) with an average of **1.74** latent steps and **9.0** output tokens, delivering a **6.2×** inference speedup over explicit thinking VLMs (`1.634s` vs. `10.168s` per query).
 
 ---
 
@@ -31,9 +31,9 @@ Official PyTorch implementation, model weights, and full training corpora for **
 </p>
 
 1. **Stage 1 — Fused-Latent Alignment (`fmlr/train_stage1.py`)**: Performs on-policy autoregressive latent unrolling, supervising emitted hidden states against 4,096-D `Qwen3-VL-Embedding-8B` fused step targets while calibrating the binary `<latent>` / `</latent_end>` stopping boundary and final `<answer>` cross-entropy.
-2. **Stage 2 — Minimum Sufficient Latent GRPO (`fmlr/train_stage2_msl_grpo.py`)**: Samples groups of $G = 8$ hybrid trajectories per prompt, probes each prefix $m \in \{1, \dots, K_i\}$ to locate the earliest sufficient latent step $k^*$ where gold-answer confidence exceeds $\tau = 0.70$, and optimizes:
+2. **Stage 2 — Minimum-Sufficient Latent GRPO (`fmlr/train_stage2_msl_grpo.py`)**: Samples groups of $G$ hybrid trajectories per prompt, probes each latent prefix $k \in \{1, \dots, O_i\}$ ($B = 8$) to locate the earliest sufficient step $k^*$ where gold-answer confidence exceeds $\tau = 0.70$, and optimizes:
    $$R_i = C_i \bigl(1 + \lambda_{\mathrm{suf}} S_i\bigr) - \lambda_{\mathrm{len}} \frac{O_i}{B}$$
-   anchored to the frozen Stage-1 reference policy via exact Gaussian, Bernoulli, and categorical KL regularization.
+   anchored to the frozen Stage-1 reference policy via exact Gaussian, Bernoulli, and categorical KL regularization ($\sigma = 0.5$, $\lambda_{\mathrm{suf}} = 0.3$, $\lambda_{\mathrm{len}} = 0.1$, $\beta = 0.01$).
 
 ### 2. Bidirectional-Verified Dataset Construction
 
@@ -45,13 +45,62 @@ Official PyTorch implementation, model weights, and full training corpora for **
 
 ## Main Results & Empirical Analysis
 
-| Model | Backbone | MMVP | HR-4K | HR-8K | AI2D | MME-RW | V\* | TextVQA | VisPuz | **Avg.** | **Mean $K$** |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Base Instruct | Qwen3-VL-8B-Instruct | 76.7 | 74.8 | 70.6 | 83.2 | 52.8 | 82.2 | 82.9 | 36.3 | 69.94 | — |
-| Visual CoT SFT | Qwen3-VL-8B-Instruct | 78.0 | 76.9 | 71.1 | 82.8 | 54.1 | 83.2 | 82.1 | 36.7 | 70.61 | — |
-| Refine CoT SFT | Qwen3-VL-8B-Instruct | 78.7 | 77.2 | 71.5 | 83.1 | 54.6 | 83.8 | 82.4 | 37.0 | 71.04 | — |
-| **FMLR-8B (Stage 1)** | Qwen3-VL-8B-Instruct | 79.3 | 77.6 | 72.4 | 81.9 | 56.8 | 84.3 | 81.2 | 38.7 | 71.53 | 1.00 |
-| **FMLR-8B (Full, Ours)** | Qwen3-VL-8B-Instruct | **81.7** | **80.0** | **74.1** | **84.6** | **60.2** | **85.9** | **83.2** | **41.9** | **73.95** | **1.74** |
+### 1. Comparison Across 8 Vision-Centric Benchmarks (Table 1, 13,266 Questions)
+
+| Model | MMVP | HR-4K | HR-8K | AI2D | MME-RW | V\* | TextVQA | VisPuz |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| *Closed-source Frontier Models* | | | | | | | | |
+| GPT-4o | 72.0 | 59.0 | 55.5 | 84.6 | 52.0 | 67.5 | 77.4 | 41.3 |
+| Gemini-2.0-Flash | — | — | — | — | — | — | — | 45.0 |
+| Gemini-2.5-Pro (Thinking) | — | 87.3 | 85.4 | 90.9 | — | 83.8 | — | 60.9 |
+| GPT-5 high | — | — | — | 89.7 | — | 72.8 | — | 57.3 |
+| GPT-5 mini high | — | 78.6 | 74.4 | 88.2 | — | 78.6 | — | 59.3 |
+| Claude 3.5 Sonnet | 45.5 | — | — | 81.2 | 51.6 | — | 74.1 | 42.4 |
+| *Open-source Base VLMs (`Qwen3-VL-8B`)* | | | | | | | | |
+| Qwen3-VL-8B (Thinking) | 76.7 | 65.8 | 64.3 | 73.9 | 44.1 | 79.1 | 78.1 | 11.1 |
+| Qwen3-VL-8B (Instruct) | 78.7 | 76.8 | 69.5 | 82.3 | 49.2 | 82.7 | 83.5 | 19.7 |
+| *Explicit Visual Tool-Use Models* | | | | | | | | |
+| PixelReasoner | 67.0 | 72.9 | 66.9 | — | 49.7 | 80.1 | — | — |
+| DeepEyes | — | 75.1 | 72.6 | 37.0 | 53.2 | 83.3 | 40.4 | — |
+| DeepEyesV2 | — | 77.9 | 73.8 | — | **64.9** | 81.8 | — | — |
+| *Latent Reasoning Methods* | | | | | | | | |
+| LVR-7B | 71.7 | 70.8 | 63.0 | 77.3 | 50.6 | 81.7 | 75.1 | 29.4 |
+| Monet-7B | — | 71.0 | 68.0 | — | 55.5 | 83.3 | — | 35.0 |
+| CapImagine | — | 74.1 | 70.7 | — | 54.8 | **85.9** | — | — |
+| LVR-8B (Matched) | 78.3 | 75.0 | 70.8 | 84.8 | 51.2 | 82.2 | 80.8 | 34.4 |
+| Monet-8B (Matched) | 78.3 | 74.6 | 70.3 | 84.8 | 52.2 | 81.2 | 80.2 | 33.9 |
+| **FMLR-8B (Ours)** | **86.3** | **78.9** | **75.5** | **86.5** | 58.4 | **85.9** | **83.8** | **36.4** |
+| *$\Delta$ vs. Qwen3-VL-8B (Instruct)* | *+7.6* | *+2.1* | *+6.0* | *+4.2* | *+9.2* | *+3.2* | *+0.3* | *+16.7* |
+
+### 2. Supervision, Latent Representation & Optimization Ablation (Table 2)
+
+| Setting | MMVP | HR-4K | HR-8K | AI2D | MME-RW | V\* | TextVQA | VisPuz | **Macro** | **Mean $K$** | **Tok** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Qwen3-VL-8B-Instruct | 78.67 | 76.75 | 69.50 | 82.25 | 49.19 | 82.72 | 83.53 | 19.69 | 67.79 | — | 265.0 |
+| Qwen3-VL-8B-Thinking | 76.67 | 65.75 | 64.25 | 73.90 | 44.14 | 79.06 | 78.07 | 11.13 | 61.62 | — | 422.8 |
+| + Visual CoT SFT | 78.33 | 78.25 | 70.12 | 82.12 | 49.35 | 84.82 | 83.55 | 23.12 | 68.71 | — | 94.2 |
+| + Auto-CoT | 77.00 | 75.62 | 68.12 | 81.83 | 49.51 | 80.63 | 86.81 | 22.43 | 67.74 | — | 143.3 |
+| + Refine CoT | 80.00 | 76.00 | 69.25 | 82.97 | 49.40 | 84.29 | **87.21** | 20.80 | 68.74 | — | 126.8 |
+| + Visual CoT SFT + ZebraCoT SFT | 79.00 | 73.62 | 67.25 | 79.44 | 48.93 | **85.86** | 82.98 | 30.48 | 68.45 | — | 22.8 |
+| + Refine CoT SFT + ZebraCoT SFT | 79.33 | 73.25 | 68.12 | 82.55 | 45.13 | 85.34 | 82.77 | 30.99 | 68.44 | — | 18.4 |
+| + Refine CoT SFT + ZebraCoT GRPO | 81.67 | 77.12 | 69.62 | 83.68 | 49.56 | 84.29 | 86.97 | 20.55 | 69.18 | — | 120.6 |
+| Non-latent CoT + GRPO | 78.67 | 77.12 | 68.88 | 82.35 | 49.24 | 83.25 | 86.62 | 20.55 | 68.33 | — | 149.0 |
+| + Separate Latent (SFT, 10k matched) | 66.67 | 72.25 | 66.38 | 83.06 | 44.81 | 80.10 | 67.12 | 34.76 | 64.39 | 5.27 | 33.9 |
+| + Separate Latent + MSL-GRPO | 78.00 | 73.62 | 69.50 | 84.84 | 48.31 | 80.63 | 74.93 | 36.56 | 68.30 | 1.04 | 10.7 |
+| + Fused Latent (SFT, 10k matched) | 77.33 | 75.00 | 69.50 | 84.78 | 49.71 | 79.58 | 78.24 | 34.76 | 68.61 | 2.79 | 12.9 |
+| + Fused Latent (SFT, Stage-1) | 79.00 | 77.62 | 74.62 | 84.10 | 53.31 | 85.34 | 82.83 | 35.45 | 71.53 | 1.00 | 8.7 |
+| + Fused Latent + GRPO ($R = C$) | 83.00 | 78.50 | 75.38 | 86.40 | **58.62** | 85.34 | 83.84 | **36.64** | 73.47 | 2.30 | 9.6 |
+| **FMLR-8B (Fused Latent + MSL-GRPO)** | **86.33** | **78.88** | **75.50** | **86.46** | 58.42 | **85.86** | 83.77 | 36.39 | **73.95** | **1.74** | **9.0** |
+
+### 3. Controlled Stage-2 Reward Ablation (Table 3)
+
+| Reward Variant | MMVP | HR-4K | HR-8K | AI2D | MME-RW | V\* | TextVQA | VisPuz | **Macro** | **Mean $K$** | **Tok** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Stage-1 SFT (Fused Latent) | 79.00 | 77.62 | 74.62 | 84.10 | 53.31 | 85.34 | 82.83 | 35.45 | 71.53 | 1.00 | 8.7 |
+| + Stage-2 GRPO ($C$ only) | 83.00 | 78.50 | 75.38 | 86.40 | 58.62 | 85.34 | **83.84** | 36.64 | 73.47 | 2.30 | 9.6 |
+| + Stage-2 GRPO ($C + L$) | 83.33 | 78.38 | 75.38 | 86.08 | 58.68 | **85.86** | 83.73 | 36.47 | 73.49 | 1.00 | 8.3 |
+| + Stage-2 GRPO ($C + S$) | 83.67 | 78.62 | 75.38 | 85.72 | **59.20** | **85.86** | 83.55 | **37.16** | 73.64 | 1.01 | 8.4 |
+| **FMLR-8B (`Full`: $C + S + L$)** | **86.33** | **78.88** | **75.50** | **86.46** | 58.42 | **85.86** | 83.77 | 36.39 | **73.95** | **1.74** | **9.0** |
 
 <p align="center">
   <img src="assets/efficiency_stopping.png" width="49%" alt="Accuracy-Latency Frontier and Stopping Schedule">
@@ -68,8 +117,8 @@ Official PyTorch implementation, model weights, and full training corpora for **
 
 | Resource | HuggingFace Repository | Description |
 | :--- | :--- | :--- |
-| **Model (`Full`)** | [`tinnel123/FMLR-8B`](https://huggingface.co/tinnel123/FMLR-8B) | Standalone `Qwen3-VL-8B` checkpoint after Stage-1 Fused-Latent Alignment + Stage-2 `MSL-GRPO` (`safetensors`, 4 shards) |
-| **Datasets (All Tiers)** | [`tinnel123/FMLR-Dataset`](https://huggingface.co/datasets/tinnel123/FMLR-Dataset) | Full `FMLR-400K-SFT` (`404,055`), full `FMLR-510K-EMB` (`521,043`), decontaminated training split (`70,365` S1 + `20,588` S2), and all `VisCoT` / `Zebra-CoT` / `curated_extra` image archives |
+| **Model (`Full`)** | [`tinnel123/FMLR-8B`](https://huggingface.co/tinnel123/FMLR-8B) | Standalone `Qwen3-VL-8B` checkpoint after Stage-1 Fused-Latent Alignment + Stage-2 `MSL-GRPO` (`safetensors`, 4 shards, `16.35 GiB`) |
+| **Datasets (All Tiers)** | [`tinnel123/FMLR-Dataset`](https://huggingface.co/datasets/tinnel123/FMLR-Dataset) | Full `FMLR-400K-SFT` (`404,055`), full `FMLR-510K-EMB` (`521,043`), decontaminated training split (`70,365` S1 + `20,588` S2), and all `VisCoT` / `Zebra-CoT` / `curated_extra` image archives (`152.40 GiB`) |
 
 ---
 
@@ -199,7 +248,7 @@ NPROC_PER_NODE=8 DATA_ROOT=./datasets OUTPUT_DIR=./outputs/fmlr_8b_stage1 \
   bash scripts/run_stage1.sh
 ```
 
-### 3. Stage-2: Minimum Sufficient Latent GRPO (`MSL-GRPO`)
+### 3. Stage-2: Minimum-Sufficient Latent GRPO (`MSL-GRPO`)
 
 Trains the hybrid Gaussian–Bernoulli–categorical policy on top of the Stage-1 checkpoint and exports a standalone merged HuggingFace checkpoint (`--save-merged`):
 
