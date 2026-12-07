@@ -1,6 +1,7 @@
 # FMLR: Fused Multi-Latent Reasoning
 
 <p align="center">
+  <a href="https://arxiv.org/abs/2612.07173"><img src="https://img.shields.io/badge/Paper-arXiv%3A2612.07173-B31B1B?logo=arxiv&logoColor=white" alt="arXiv Paper"></a>
   <a href="https://huggingface.co/tinnel123/FMLR-8B"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Model-FMLR--8B-blue" alt="HuggingFace Model"></a>
   <a href="https://huggingface.co/datasets/tinnel123/FMLR-Dataset"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Dataset-FMLR--Dataset-amber" alt="HuggingFace Dataset"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-slate" alt="License"></a>
@@ -319,3 +320,21 @@ FMLR/
 ## License
 
 This project is released under the [Apache 2.0 License](LICENSE).
+
+---
+
+## Citation
+
+If you find FMLR useful for your research, please consider citing our paper:
+
+```bibtex
+@misc{xu2026fusedmultilatentreasoningunified,
+      title={Fused Multi-Latent Reasoning: Unified Multimodal Reasoning in Latent Space}, 
+      author={Tianrun Xu and Qixun Wang and Yue Sun and Yuan Wang and Fengyun Rao and Jing Lyu and Yifan Sun and Jing Liu and Feng Chen},
+      year={2026},
+      eprint={2612.07173},
+      archivePrefix={arXiv},
+      primaryClass={cs.CV},
+      url={https://arxiv.org/abs/2612.07173}, 
+}
+```
