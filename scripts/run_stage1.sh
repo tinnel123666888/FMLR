@@ -19,10 +19,11 @@ torchrun --nproc_per_node="${NPROC_PER_NODE}" -m fmlr.train_stage1 \
   --train-jsonl "${TRAIN_JSONL}" \
   --image-root "${DATA_ROOT}" \
   --output-dir "${OUTPUT_DIR}" \
-  --max-steps 500 \
-  --save-steps 125 \
+  --max-steps 480 \
+  --save-steps 120 \
   --grad-accum 8 \
-  --lr 1e-5 \
+  --lr 8e-6 \
+  --max-latent-steps 6 \
   --lambda-lat 0.15 \
   --cos-weight 0.25 \
   --lambda-stop 0.15 \

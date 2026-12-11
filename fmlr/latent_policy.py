@@ -34,11 +34,14 @@ class LatentPolicyConfig:
     stop_temperature: float = 1.0
     use_cache: bool = True
     replay_mode: str = "sequential"
+    continue_logit_bias: float = 0.0
     answer_prefix_ids: tuple[int, ...] = ()
 
     def __post_init__(self):
         if not math.isfinite(self.sigma) or self.sigma <= 0:
             raise ValueError("sigma must be finite and strictly positive")
+        if not math.isfinite(self.continue_logit_bias):
+            raise ValueError("continue_logit_bias must be finite")
         if not 0 <= self.min_latent_steps <= self.max_latent_steps:
             raise ValueError("require 0 <= min_latent_steps <= max_latent_steps")
         if self.max_latent_steps < 0 or self.max_answer_tokens < 1:
@@ -474,6 +477,9 @@ class LatentActor(nn.Module):
         while len(actions) < cfg.max_latent_steps:
             if len(actions) >= cfg.min_latent_steps:
                 binary_logits = last_logits[[cfg.latent_token_id, cfg.latent_end_id]] / cfg.stop_temperature
+                if cfg.continue_logit_bias != 0.0 and len(actions) < 3:
+                    binary_logits = binary_logits.clone()
+                    binary_logits[0] = binary_logits[0] + float(cfg.continue_logit_bias)
                 binary_logps = F.log_softmax(binary_logits, dim=-1)
                 decision = (
                     int(binary_logits.argmax())
@@ -596,6 +602,9 @@ class LatentActor(nn.Module):
                 if prediction_pos in stop_at:
                     index = stop_at[prediction_pos]
                     binary_logits = last_logits[[cfg.latent_token_id, cfg.latent_end_id]] / cfg.stop_temperature
+                    if cfg.continue_logit_bias != 0.0 and (index + cfg.min_latent_steps) < 3:
+                        binary_logits = binary_logits.clone()
+                        binary_logits[0] = binary_logits[0] + float(cfg.continue_logit_bias)
                     binary_logps = F.log_softmax(binary_logits, dim=-1)
                     decision = int(trajectory.stop_actions[index])
                     stop_logps.append(binary_logps[decision])
@@ -669,6 +678,11 @@ class LatentActor(nn.Module):
         latent_logps = gaussian_log_prob(actions, latent_means, cfg.sigma)
         stop_pos = trajectory.stop_positions.to(device) - offset
         binary_logits = logits[0, stop_pos][:, [cfg.latent_token_id, cfg.latent_end_id]].float() / cfg.stop_temperature
+        if cfg.continue_logit_bias != 0.0 and stop_pos.numel() > 0:
+            binary_logits = binary_logits.clone()
+            step_ks = torch.arange(stop_pos.numel(), device=device) + cfg.min_latent_steps
+            mask_b = step_ks < 3
+            binary_logits[mask_b, 0] = binary_logits[mask_b, 0] + float(cfg.continue_logit_bias)
         binary_logps = F.log_softmax(binary_logits, dim=-1)
         stop_logps = binary_logps.gather(1, trajectory.stop_actions.to(device)[:, None]).squeeze(1)
         answer_pos = trajectory.answer_positions.to(device) - 1 - offset

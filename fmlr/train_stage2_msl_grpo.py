@@ -1,9 +1,10 @@
 """Stage-2 Minimum Sufficient Latent GRPO (MSL-GRPO) Trainer for FMLR.
 
 Jointly optimizes continuous Gaussian latent actions, binary `<latent>` / `</latent_end>`
-stopping decisions, and discrete `<answer>` tokens under the composite MSL-GRPO reward:
-  R_i = C_i * (1 + lambda_suf * S_i) - lambda_len * (O_i / B)
-with KL regularization against the frozen Stage-1 policy via `model.disable_adapter()`.
+stopping decisions, and discrete `<answer>` tokens under the composite MSL-GRPO reward (Eq. 5):
+  R_i = C_i * (1 + lambda_suf * S_i) - lambda_len * ((O_i - 1) / B) - gamma_abs * E_i
+with KL regularization against the frozen Stage-1 policy via `model.disable_adapter()`
+and optional Best-of-G positive-trajectory anchoring (`--pos-sft-weight`).
 """
 from __future__ import annotations
 
@@ -51,12 +52,16 @@ def write_json(path: Path, obj: dict) -> None:
 
 
 def normalize_answer(raw: str) -> str:
-    text = raw.strip()
-    match = re.search(r"<answer>\s*(.*?)\s*</answer>", text, flags=re.S | re.I)
-    if match:
+    text = re.sub(r"(?:(?:<\|im_end\|>|<\|endoftext\|>)\s*)+$", "", str(raw or "").strip()).strip()
+    if re.search(r"</?answer\b", text, flags=re.I):
+        if len(re.findall(r"<answer>", text, flags=re.I)) != 1 or len(re.findall(r"</answer>", text, flags=re.I)) != 1:
+            return ""
+        match = re.fullmatch(r"<answer>\s*(.*?)\s*</answer>", text, flags=re.S | re.I)
+        if not match:
+            return ""
         text = match.group(1).strip()
-    else:
-        text = re.sub(r"</?answer\b[^>]*>|<\|[^>]+\|>", "", text, flags=re.I).strip()
+    if not text or re.search(r"<\|[^>]*>|</?(?:answer|latent|think)\b", text, flags=re.I):
+        return ""
     text = text.rstrip(".。").strip()
     opt = re.fullmatch(r"(?:\(([A-F])\)|\[([A-F])\]|([A-F])[.):]?)", text, flags=re.I)
     if opt:
@@ -64,10 +69,53 @@ def normalize_answer(raw: str) -> str:
     return re.sub(r"\s+", " ", text).casefold()
 
 
-def is_correct_train(pred_raw: str, gold_raw: str) -> bool:
+ABSTAIN_OPTION_RE = re.compile(
+    r"\b(?:none of the above|none of these|not present|not shown|not visible|"
+    r"cannot be determined|can't be determined|unanswerable|insufficient information|"
+    r"not in the image|no such|not applicable|n/a|unknown|neither)\b",
+    flags=re.I,
+)
+
+
+def parse_question_option_texts(question: str) -> dict[str, str]:
+    found = re.findall(r"(?:^|\n|\s{2,})\s*(?:\(([A-F])\)|([A-F])[.):]\s+)([^\n]+)", question, flags=re.I)
+    out: dict[str, str] = {}
+    for g1, g2, txt in found:
+        letter = (g1 or g2).upper()
+        norm_txt = re.sub(r"\s+", " ", txt.strip().rstrip(".。")).casefold()
+        if norm_txt:
+            out[letter] = norm_txt
+    return out
+
+
+def option_e_is_abstention(question: str) -> bool:
+    e_txt = parse_question_option_texts(question).get("E", "")
+    return bool(e_txt and ABSTAIN_OPTION_RE.search(e_txt))
+
+
+def resolve_predicted_choice_letter(pred_raw: str, question: str = "") -> str:
+    p = normalize_answer(pred_raw)
+    if len(p) == 1 and p in "ABCDEF":
+        return p
+    if question and len(p) >= 1:
+        opt_map = parse_question_option_texts(question)
+        matched = [ch for ch, otxt in opt_map.items() if p == otxt]
+        if len(matched) == 1:
+            return matched[0]
+    return ""
+
+
+def is_correct_train(pred_raw: str, gold_raw: str, question: str = "") -> bool:
     p = normalize_answer(pred_raw)
     g = normalize_answer(gold_raw)
-    return bool(p and g and p == g)
+    if not p or not g:
+        return False
+    if p == g:
+        return True
+    if question and len(g) == 1 and g in "ABCDEF":
+        if resolve_predicted_choice_letter(pred_raw, question) == g:
+            return True
+    return False
 
 
 def extract_mcq_choices(question: str, gold: str, tokenizer) -> dict[str, tuple[int, ...]] | None:
@@ -137,17 +185,20 @@ def main() -> int:
     parser.add_argument("--save-steps", type=int, default=60)
     parser.add_argument("--grad-accum", type=int, default=2)
     parser.add_argument("--num-generations", type=int, default=8, help="Group size G.")
-    parser.add_argument("--lora-rank", type=int, default=16)
-    parser.add_argument("--lora-alpha", type=int, default=32)
+    parser.add_argument("--lora-rank", type=int, default=64)
+    parser.add_argument("--lora-alpha", type=int, default=128)
     parser.add_argument("--lora-merger", action="store_true", help="Also adapt visual merger linear layers.")
-    parser.add_argument("--lr", type=float, default=1e-5)
+    parser.add_argument("--lr", type=float, default=2e-5)
     parser.add_argument("--warmup-steps", type=int, default=15)
-    parser.add_argument("--beta-kl", type=float, default=0.01)
+    parser.add_argument("--beta-kl", type=float, default=0.04)
     parser.add_argument("--clip-eps", type=float, default=0.2)
-    parser.add_argument("--sigma", type=float, default=0.5)
+    parser.add_argument("--sigma", type=float, default=0.35)
     parser.add_argument("--tau-suf", type=float, default=0.70, help="Sufficiency confidence threshold tau.")
     parser.add_argument("--lambda-suf", type=float, default=0.30, help="Minimum sufficient latent bonus weight.")
-    parser.add_argument("--lambda-len", type=float, default=0.10, help="Over-thinking step penalty weight.")
+    parser.add_argument("--lambda-len", type=float, default=0.05, help="Per-unit latent step cost weight.")
+    parser.add_argument("--false-abstain-penalty", type=float, default=0.40, help="Penalty gamma_abs for spurious option-E abstention on 5-choice items.")
+    parser.add_argument("--pos-sft-weight", type=float, default=0.12, help="Best-of-G positive-trajectory anchor weight lambda_pos.")
+    parser.add_argument("--continue-logit-bias", type=float, default=3.82, help="Calibrated early continuation shift b_cont for k < 3.")
     parser.add_argument("--rollout-temp", type=float, default=1.0)
     parser.add_argument("--min-latent-steps", type=int, default=1)
     parser.add_argument("--max-latent-steps", type=int, default=8)
@@ -263,6 +314,7 @@ def main() -> int:
         stop_temperature=1.0,
         use_cache=True,
         replay_mode="full" if args.full_replay else "sequential",
+        continue_logit_bias=args.continue_logit_bias,
     )
     actor = LatentActor(model, policy_cfg)
 
@@ -300,19 +352,21 @@ def main() -> int:
 
     def compute_group_rewards(row: dict, trajs: list) -> tuple[list[float], list[bool]]:
         gold = str(row["answer"]).strip()
-        choice_ids = extract_mcq_choices(row["question"], gold, tokenizer)
+        q_text = str(row["question"])
+        choice_ids = extract_mcq_choices(q_text, gold, tokenizer)
         gold_letter = gold.upper().strip("(). ")
+        has_e_opt = option_e_is_abstention(q_text)
         budget = float(max(args.max_latent_steps, 1))
         rewards, corrects = [], []
 
         for tr in trajs:
             ans_txt = ans_pref + tokenizer.decode(tr.answer_ids, skip_special_tokens=False)
-            ok = is_correct_train(ans_txt, gold)
+            ok = is_correct_train(ans_txt, gold, q_text)
             corrects.append(ok)
             k = tr.latent_steps
             k_star = None
 
-            if choice_ids is not None and gold_letter in choice_ids and k >= 1 and (args.lambda_suf > 0 or args.lambda_len > 0):
+            if ok and choice_ids is not None and gold_letter in choice_ids and k >= 1 and args.lambda_suf > 0:
                 try:
                     probs_by_prefix = actor.probe_prefix_options(tr, choice_ids)
                     suf_steps = [idx + 1 for idx, d in enumerate(probs_by_prefix) if d.get(gold_letter, 0.0) >= args.tau_suf]
@@ -321,12 +375,17 @@ def main() -> int:
                 except Exception:
                     k_star = None
 
-            suf_bonus = 0.0
-            if ok and k_star is not None:
-                suf_bonus = 1.0 - abs(k - k_star) / budget
+            suf_bonus = (1.0 - abs(k - k_star) / budget) if (ok and k_star is not None) else 0.0
+            false_abstain = 0.0
+            if (not ok) and args.false_abstain_penalty > 0 and has_e_opt and gold_letter in ("A", "B", "C", "D"):
+                if resolve_predicted_choice_letter(ans_txt, q_text) == "E":
+                    false_abstain = 1.0
 
-            overthink = float(max(0, k - k_star)) if k_star is not None else float(k)
-            r = (1.0 if ok else 0.0) * (1.0 + args.lambda_suf * suf_bonus) - args.lambda_len * (overthink / budget)
+            r = (
+                (1.0 if ok else 0.0) * (1.0 + args.lambda_suf * suf_bonus)
+                - args.lambda_len * (float(max(0, k - 1)) / budget)
+                - args.false_abstain_penalty * false_abstain
+            )
             rewards.append(r)
 
         return rewards, corrects
@@ -381,6 +440,11 @@ def main() -> int:
             std = float(rew_t.std().item())
             nonflat = 1.0 if (any(corrects) and std > 1e-4) else 0.0
             advs = ((rew_t - rew_t.mean()) / (std + 1e-5)).tolist() if nonflat else [0.0] * len(trajs)
+            best_pos_idx = (
+                max((i for i, ok in enumerate(corrects) if ok), key=lambda i: float(rew_t[i].item()))
+                if (args.pos_sft_weight > 0 and any(corrects))
+                else -1
+            )
 
             group_kl = 0.0
             n_g = len(trajs)
@@ -436,6 +500,11 @@ def main() -> int:
                     kl_val = torch.stack(kl_terms).mean() if kl_terms else torch.tensor(0.0, device=device)
 
                     traj_loss = pg_loss + args.beta_kl * kl_val
+                    if g_idx == best_pos_idx and args.pos_sft_weight > 0:
+                        sft_term = -cur_scores.answer_logps.mean()
+                        if cur_scores.stop_logps.numel() > 0:
+                            sft_term = sft_term - 0.25 * cur_scores.stop_logps.mean()
+                        traj_loss = traj_loss + args.pos_sft_weight * sft_term
                     (traj_loss / float(args.grad_accum * n_g)).backward()
                     group_kl += float(kl_val.detach().item())
                     del cur_scores, ref_lat_means, ref_stop_probs, ref_ans_logits, pg_loss, kl_val, traj_loss

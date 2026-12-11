@@ -26,8 +26,9 @@ def main() -> int:
     parser.add_argument("--min-latent-steps", type=int, default=1)
     parser.add_argument("--max-latent-steps", type=int, default=8)
     parser.add_argument("--max-answer-tokens", type=int, default=64)
-    parser.add_argument("--min-pixels", type=int, default=128 * 28 * 28)
-    parser.add_argument("--max-pixels", type=int, default=12800 * 28 * 28)
+    parser.add_argument("--continue-logit-bias", type=float, default=3.82)
+    parser.add_argument("--min-pixels", type=int, default=2408448)
+    parser.add_argument("--max-pixels", type=int, default=16777216)
     args = parser.parse_args()
 
     torch.set_grad_enabled(False)
@@ -67,11 +68,12 @@ def main() -> int:
         eos_token_id=tokenizer.eos_token_id,
         pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
         answer_prefix_ids=tuple(tokenizer.encode(answer_prefix, add_special_tokens=False)),
-        sigma=0.5,
+        sigma=0.35,
         min_latent_steps=args.min_latent_steps,
         max_latent_steps=args.max_latent_steps,
         max_answer_tokens=args.max_answer_tokens,
         use_cache=True,
+        continue_logit_bias=args.continue_logit_bias,
     )
     actor = LatentActor(model, policy_cfg)
 

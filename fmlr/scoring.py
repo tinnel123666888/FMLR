@@ -31,6 +31,17 @@ DEFAULT_DATASETS = (
     "visualpuzzles",
 )
 
+EXPECTED_BENCHMARK_COUNTS = {
+    "mmvp": 300,
+    "hrbench_4k": 800,
+    "hrbench_8k": 800,
+    "ai2d": 3088,
+    "mme_realworld_lite": 1919,
+    "vstar": 191,
+    "textvqa": 5000,
+    "visualpuzzles": 1168,
+}
+
 JUDGE_PROMPT_TEMPLATE = (
     "Your task is to judge whether the response expresses the same meaning "
     "as the answer of a question.\n"
@@ -218,27 +229,48 @@ def score_evaluation_directory(
     pred_dir: Path,
     manifest_dir: Path | None = None,
     input_jsonl: Path | None = None,
+    datasets: tuple[str, ...] | None = None,
+    allow_partial: bool = False,
     judge_api_base: str | None = None,
     judge_api_key: str = "",
     judge_model: str = "",
+    judge_textvqa: bool = False,
+    verdicts_jsonl: Path | None = None,
     judge_workers: int = 16,
 ) -> dict:
     expected = {}
     if input_jsonl is not None:
+        filter_ds = set(datasets) if datasets is not None else None
         for idx, line in enumerate(input_jsonl.read_text(encoding="utf-8").splitlines()):
             if line.strip():
                 r = json.loads(line)
                 ds = r.get("dataset") or r.get("source") or "custom"
+                if filter_ds is not None and ds not in filter_ds:
+                    continue
                 rid = str(r.get("id") or f"row_{idx}")
                 expected[f"{ds}::{rid}"] = dict(r, dataset=ds, id=rid, gold=r.get("gold") or r.get("answer"))
     elif manifest_dir is not None:
-        for ds in DEFAULT_DATASETS:
+        active_datasets = datasets if datasets is not None else DEFAULT_DATASETS
+        missing_files = [ds for ds in active_datasets if not (manifest_dir / f"{ds}.jsonl").is_file()]
+        if missing_files and not allow_partial:
+            raise FileNotFoundError(
+                f"Missing benchmark manifests in {manifest_dir}: {missing_files}. "
+                "Pass --allow-partial or --datasets to score a subset."
+            )
+        for ds in active_datasets:
             p = manifest_dir / f"{ds}.jsonl"
             if p.is_file():
+                ds_rows = 0
                 for line in p.read_text(encoding="utf-8").splitlines():
                     if line.strip():
                         r = json.loads(line)
                         expected[f"{ds}::{r['id']}"] = dict(r, dataset=ds)
+                        ds_rows += 1
+                if (not allow_partial) and ds in EXPECTED_BENCHMARK_COUNTS and ds_rows != EXPECTED_BENCHMARK_COUNTS[ds]:
+                    raise ValueError(
+                        f"Benchmark {ds} has {ds_rows} items in {p}, expected {EXPECTED_BENCHMARK_COUNTS[ds]}. "
+                        "Pass --allow-partial to override."
+                    )
     else:
         raise ValueError("Provide either manifest_dir or input_jsonl")
 
@@ -254,38 +286,67 @@ def score_evaluation_directory(
                 if uid in expected and not rec.get("error"):
                     preds[uid] = rec
 
+    missing_uids = [uid for uid in expected if uid not in preds]
+    if missing_uids and not allow_partial:
+        raise RuntimeError(
+            f"Incomplete predictions in {pred_dir}: covered {len(preds)}/{len(expected)} expected items "
+            f"({len(missing_uids)} missing, e.g. {missing_uids[:3]}). Pass --allow-partial to score partial outputs."
+        )
+
+    archived_verdicts: dict[str, float] = {}
+    if verdicts_jsonl is not None:
+        for line in verdicts_jsonl.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                vrec = json.loads(line)
+                vuid = vrec.get("uid") or f"{vrec.get('dataset')}::{vrec.get('id')}"
+                if "judge_score" in vrec:
+                    archived_verdicts[vuid] = float(vrec["judge_score"])
+                elif "score" in vrec:
+                    archived_verdicts[vuid] = float(vrec["score"])
+
     by_dataset: dict[str, list[dict]] = {}
     judge_tasks = []
 
     for uid, row in expected.items():
-        rec = preds.get(uid, {"answer": "", "latent_count": 0, "answer_tokens": 0})
-        det = score_prediction(rec.get("answer", ""), row)
+        has_pred = uid in preds
+        rec = preds.get(uid, {})
+        det = score_prediction(rec.get("answer", ""), row) if has_pred else {"score": 0.0, "valid": False}
+        item_score = archived_verdicts[uid] if (has_pred and uid in archived_verdicts) else det["score"]
         item_res = {
             "uid": uid,
             "dataset": row["dataset"],
             "id": row["id"],
-            "score": det["score"],
+            "covered": has_pred,
+            "score": item_score,
             "valid": det["valid"],
-            "latent_count": int(rec.get("latent_count", 0)),
-            "answer_tokens": int(rec.get("answer_tokens", 0)),
-            "latency_s": float(rec.get("latency_s", 0.0)),
+            "latent_count": int(rec.get("latent_count", 0)) if has_pred else None,
+            "sampled_answer_tokens": int(rec.get("sampled_answer_tokens", rec.get("answer_tokens", 0))) if has_pred else None,
+            "extracted_answer_tokens": int(rec.get("extracted_answer_tokens", rec.get("answer_tokens", 0))) if has_pred else None,
+            "generated_sequence_tokens": int(rec.get("generated_sequence_tokens", 0)) if has_pred else None,
+            "latency_s": float(rec.get("latency_s", 0.0)) if has_pred else None,
         }
         by_dataset.setdefault(row["dataset"], []).append(item_res)
 
         if (
-            judge_api_base
+            has_pred
+            and uid not in archived_verdicts
+            and judge_api_base
             and judge_model
-            and dataset_kind(row["dataset"]) != "textvqa"
-            and det["score"] < 1.0
+            and (judge_textvqa or dataset_kind(row["dataset"]) != "textvqa")
+            and det["score"] == 0.0
         ):
             cleaned = extract_lenient_answer(rec.get("answer", ""))
             single_opt = _letter(cleaned)
             gold_opt = _letter(str(row.get("gold") or ""))
             if cleaned and not (single_opt and gold_opt and single_opt != gold_opt):
-                gold_full = str(row.get("gold") or "")
-                opts = row.get("options") or {}
-                if gold_opt and gold_opt in opts and opts[gold_opt].strip().upper() != gold_opt:
-                    gold_full = f"({gold_opt}) {opts[gold_opt]}"
+                if dataset_kind(row["dataset"]) == "textvqa":
+                    uniq_refs = list(dict.fromkeys(str(a).strip() for a in (row.get("answers") or []) if str(a).strip()))
+                    gold_full = " / ".join(uniq_refs[:5])
+                else:
+                    gold_full = str(row.get("gold") or "")
+                    opts = row.get("options") or {}
+                    if gold_opt and gold_opt in opts and opts[gold_opt].strip().upper() != gold_opt:
+                        gold_full = f"({gold_opt}) {opts[gold_opt]}"
                 judge_tasks.append((item_res, row["question"], gold_full, cleaned))
 
     if judge_tasks and judge_api_base and judge_model:
@@ -304,31 +365,76 @@ def score_evaluation_directory(
 
     summary_datasets = {}
     accs = []
+    macro_ks = []
+    macro_gen_toks = []
+    macro_ext_ans_toks = []
+    macro_samp_ans_toks = []
     all_k = []
-    all_tok = []
+    all_gen_tok = []
+    all_ext_ans_tok = []
+    all_samp_ans_tok = []
     for ds, items in by_dataset.items():
         n = len(items)
+        cov_items = [x for x in items if x["covered"]]
+        n_cov = len(cov_items)
+        ds_complete = (n > 0) and (n_cov == n) and (ds not in EXPECTED_BENCHMARK_COUNTS or n == EXPECTED_BENCHMARK_COUNTS[ds])
         acc = (math.fsum(x["score"] for x in items) / n * 100.0) if n else 0.0
-        mean_k = (sum(x["latent_count"] for x in items) / n) if n else 0.0
-        mean_tok = (sum(x["answer_tokens"] for x in items) / n) if n else 0.0
-        hist = Counter(x["latent_count"] for x in items)
+        mean_k = (sum(x["latent_count"] for x in cov_items) / n_cov) if n_cov else 0.0
+        mean_gen_tok = (sum(x["generated_sequence_tokens"] for x in cov_items) / n_cov) if n_cov else 0.0
+        mean_ext_ans_tok = (sum(x["extracted_answer_tokens"] for x in cov_items) / n_cov) if n_cov else 0.0
+        mean_samp_ans_tok = (sum(x["sampled_answer_tokens"] for x in cov_items) / n_cov) if n_cov else 0.0
+        hist = Counter(x["latent_count"] for x in cov_items)
         summary_datasets[ds] = {
             "count": n,
+            "covered": n_cov,
+            "complete": ds_complete,
             "accuracy": round(acc, 2),
             "mean_latent_steps": round(mean_k, 3),
-            "mean_answer_tokens": round(mean_tok, 2),
+            "mean_generated_sequence_tokens": round(mean_gen_tok, 2),
+            "mean_extracted_answer_tokens": round(mean_ext_ans_tok, 2),
+            "mean_sampled_answer_tokens": round(mean_samp_ans_tok, 2),
+            "mean_answer_tokens": round(mean_samp_ans_tok, 2),
             "latent_histogram": {str(k): hist[k] for k in sorted(hist)},
         }
         accs.append(acc)
-        all_k.extend(x["latent_count"] for x in items)
-        all_tok.extend(x["answer_tokens"] for x in items)
+        if n_cov:
+            macro_ks.append(mean_k)
+            macro_gen_toks.append(mean_gen_tok)
+            macro_ext_ans_toks.append(mean_ext_ans_tok)
+            macro_samp_ans_toks.append(mean_samp_ans_tok)
+        all_k.extend(x["latent_count"] for x in cov_items)
+        all_gen_tok.extend(x["generated_sequence_tokens"] for x in cov_items)
+        all_ext_ans_tok.extend(x["extracted_answer_tokens"] for x in cov_items)
+        all_samp_ans_tok.extend(x["sampled_answer_tokens"] for x in cov_items)
 
+    pooled_hist = Counter(all_k)
+    n_total_k = len(all_k)
+    is_full_8 = (
+        set(summary_datasets.keys()) == set(DEFAULT_DATASETS)
+        and len(expected) == 13266
+        and len(preds) == 13266
+        and all(summary_datasets[ds]["complete"] for ds in DEFAULT_DATASETS)
+    )
     return {
+        "loaded_benchmarks": len(summary_datasets),
+        "complete_8_benchmarks": is_full_8,
+        "all_expected_covered": len(preds) == len(expected) and len(expected) > 0,
         "macro_average": round(sum(accs) / len(accs), 2) if accs else 0.0,
-        "overall_mean_latent_steps": round(sum(all_k) / len(all_k), 3) if all_k else 0.0,
-        "overall_mean_answer_tokens": round(sum(all_tok) / len(all_tok), 2) if all_tok else 0.0,
+        "macro_mean_latent_steps": round(sum(macro_ks) / len(macro_ks), 3) if macro_ks else 0.0,
+        "macro_mean_generated_sequence_tokens": round(sum(macro_gen_toks) / len(macro_gen_toks), 2) if macro_gen_toks else 0.0,
+        "macro_mean_extracted_answer_tokens": round(sum(macro_ext_ans_toks) / len(macro_ext_ans_toks), 2) if macro_ext_ans_toks else 0.0,
+        "macro_mean_sampled_answer_tokens": round(sum(macro_samp_ans_toks) / len(macro_samp_ans_toks), 2) if macro_samp_ans_toks else 0.0,
+        "micro_mean_latent_steps": round(sum(all_k) / len(all_k), 3) if all_k else 0.0,
+        "micro_mean_generated_sequence_tokens": round(sum(all_gen_tok) / len(all_gen_tok), 2) if all_gen_tok else 0.0,
+        "micro_mean_extracted_answer_tokens": round(sum(all_ext_ans_tok) / len(all_ext_ans_tok), 2) if all_ext_ans_tok else 0.0,
+        "micro_mean_sampled_answer_tokens": round(sum(all_samp_ans_tok) / len(all_samp_ans_tok), 2) if all_samp_ans_tok else 0.0,
+        "pooled_latent_histogram": {str(k): pooled_hist[k] for k in sorted(pooled_hist)},
+        "pooled_latent_pct": {str(k): round(100.0 * pooled_hist[k] / n_total_k, 2) for k in sorted(pooled_hist)} if n_total_k else {},
+        "overall_mean_latent_steps": round(sum(macro_ks) / len(macro_ks), 3) if macro_ks else 0.0,
+        "overall_mean_answer_tokens": round(sum(all_samp_ans_tok) / len(all_samp_ans_tok), 2) if all_samp_ans_tok else 0.0,
         "evaluated_items": len(preds),
         "expected_items": len(expected),
+        "missing_items": len(expected) - len(preds),
         "datasets": summary_datasets,
     }
 
@@ -338,19 +444,32 @@ def main() -> int:
     parser.add_argument("--pred-dir", type=Path, required=True)
     parser.add_argument("--manifest-dir", type=Path, default=None)
     parser.add_argument("--input-jsonl", type=Path, default=None)
+    parser.add_argument("--datasets", type=str, default=None, help="Optional comma-separated benchmark subset.")
+    parser.add_argument("--allow-partial", action="store_true", help="Allow missing predictions or subset benchmarks without raising.")
     parser.add_argument("--output-json", type=Path, default=None)
     parser.add_argument("--judge-api-base", type=str, default=None)
     parser.add_argument("--judge-api-key", type=str, default="")
     parser.add_argument("--judge-model", type=str, default="")
+    parser.add_argument("--judge-textvqa", action="store_true", help="Also apply LLM semantic fallback to zero-credit TextVQA responses.")
+    parser.add_argument("--verdicts-jsonl", type=Path, default=None, help="Optional archived per-item verdict JSONL for exact deterministic replay.")
     args = parser.parse_args()
 
+    selected_datasets = (
+        tuple(x.strip() for x in args.datasets.split(",") if x.strip())
+        if args.datasets
+        else None
+    )
     result = score_evaluation_directory(
         pred_dir=args.pred_dir,
         manifest_dir=args.manifest_dir,
         input_jsonl=args.input_jsonl,
+        datasets=selected_datasets,
+        allow_partial=args.allow_partial,
         judge_api_base=args.judge_api_base,
         judge_api_key=args.judge_api_key,
         judge_model=args.judge_model,
+        judge_textvqa=args.judge_textvqa,
+        verdicts_jsonl=args.verdicts_jsonl,
     )
     out_path = args.output_json or (args.pred_dir / "scorecard.json")
     out_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
